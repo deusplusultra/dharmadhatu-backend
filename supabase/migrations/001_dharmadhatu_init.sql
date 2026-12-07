@@ -142,3 +142,11 @@ CREATE POLICY "dana_ledger_public_read" ON public.dana_ledger FOR SELECT USING (
 -- Communion memory: private to owning pilgrim + user can delete anytime
 CREATE POLICY "communion_memory_self_select" ON public.communion_memory FOR SELECT USING (auth.uid() = user_id);
 CREATE POLICY "communion_memory_self_delete" ON public.communion_memory FOR DELETE USING (auth.uid() = user_id);
+
+-- Explicit PostgREST Role Grants
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO service_role;
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO service_role;
+GRANT SELECT ON public.offerings, public.dana_ledger TO anon, authenticated;
+GRANT SELECT, UPDATE ON public.profiles TO authenticated;
+GRANT ALL ON public.natal_alignments, public.station_rituals, public.blessed_amulets, public.communion_memory TO authenticated;

@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import cors from 'cors';
@@ -19,6 +20,13 @@ import { getRegionalSchedule } from './services/ceremonyScheduler.js';
 import { getUserMemorySummaries, handleDeityCommunion, wipeUserMemory } from './services/deityCommunion.js';
 import { moderateDisplayName } from './services/moderation.js';
 import { createStripeCheckoutSession, verifyStripeWebhookSignature } from './services/stripeRails.js';
+import {
+  isSupabaseConfigured,
+  syncAmuletToSupabase,
+  syncDanaLedgerToSupabase,
+  syncOfferingToSupabase,
+  verifySupabaseConnection,
+} from './services/supabaseSync.js';
 import { CeremonyShardHub } from './ws/ceremonyShard.js';
 
 const DANA_RATE = 0.125; // 12.5% transparent Real-World Dana Humanitarian Pledge
@@ -48,13 +56,15 @@ export function createDharmadhatuServer() {
   const shardHub = new CeremonyShardHub(httpServer);
 
   // 1. Health & Architecture Info
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (_req, res) => {
     const totalStations = Object.values(REALM_STATIONS).reduce((acc, s) => acc + s.length, 0);
+    const supabaseStatus = isSupabaseConfigured() ? await verifySupabaseConnection() : { connected: false };
     res.json({
       status: 'ok',
       service: 'dharmadhatu-backend',
       architecture: 'supabase-hybrid',
-      storageMode: process.env.SUPABASE_URL ? 'supabase_ready_with_local_cache' : 'local_sqlite_dev',
+      storageMode: supabaseStatus.connected ? 'supabase_live_hybrid' : 'local_sqlite_dev',
+      supabaseConnected: supabaseStatus.connected,
       paymentRail: process.env.STRIPE_SECRET_KEY ? 'stripe_live' : 'stripe_dev_simulation',
       realmsCount: REALMS.length,
       stationsCount: totalStations,
@@ -116,8 +126,8 @@ export function createDharmadhatuServer() {
     dedication: z.string().max(240).optional().default(''),
   });
 
-  // Perform a Bespoke Deity Station Ritual -> Broadcast 3D FX & Mint Printable Blessing Amulet
-  app.post('/api/realms/:id/stations/:stationId/perform', (req, res) => {
+  // Perform a Bespoke Deity Station Ritual -> Broadcast 3D FX, Mint Printable Amulet & Sync to Supabase Storage
+  app.post('/api/realms/:id/stations/:stationId/perform', async (req, res) => {
     const realm = REALMS.find((r) => r.id === req.params.id);
     if (!realm) return res.status(404).json({ error: 'Realm not found' });
 
@@ -171,6 +181,32 @@ export function createDharmadhatuServer() {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(ritualId, userId, realm.id, station.stationId, station.uniqueActivity.actionKey, encDedication, amuletId, nowIso);
 
+    const svgMarkup = renderAmuletSvg({
+      serialNumber,
+      realmId: realm.id,
+      stationId: station.stationId,
+      pilgrimName,
+      dedication: parsed.data.dedication || '',
+      issuedAtIso: nowIso,
+      lunarDateLabel,
+    });
+
+    const supabaseMirror = await syncAmuletToSupabase({
+      id: amuletId,
+      serialNumber,
+      userId,
+      realmId: realm.id,
+      stationId: station.stationId,
+      pilgrimName,
+      dedicationEncrypted: encDedication,
+      amuletTitle: amuletSpec.amuletTitle,
+      chineseTitle: amuletSpec.chineseTitle,
+      artifactFormat: amuletSpec.artifactFormat,
+      lunarDateLabel,
+      issuedAt: nowIso,
+      svgMarkup,
+    });
+
     shardHub.broadcastStationRitual(realm.id, {
       userId,
       realmId: realm.id,
@@ -208,6 +244,8 @@ export function createDharmadhatuServer() {
         issuedAt: nowIso,
         svgUrl: `/api/amulets/${amuletId}/svg`,
         printHtmlUrl: `/api/amulets/${amuletId}/print`,
+        supabaseStoragePath: supabaseMirror.storagePath || null,
+        supabaseSignedUrl: supabaseMirror.signedUrl || null,
       },
     });
   });
@@ -406,9 +444,39 @@ export function createDharmadhatuServer() {
       now
     );
 
+    const danaId = crypto.randomUUID();
     db.prepare(
       'INSERT INTO dana_ledger (id, source_type, source_id, gross_usd, dana_usd, cause_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-    ).run(crypto.randomUUID(), 'offering', id, amountUsd, danaUsd, 'Global Buddhist Humanitarian & Reforestation Fund', now);
+    ).run(danaId, 'offering', id, amountUsd, danaUsd, 'Global Buddhist Humanitarian & Reforestation Fund', now);
+
+    // Fire-and-forget live mirror to Supabase Postgres when configured
+    void syncOfferingToSupabase({
+      id,
+      userId,
+      realmId,
+      patronName: mod.cleaned,
+      categoryLabel,
+      privateWishEncrypted: encryptSecret(privateWish),
+      offeringName,
+      amountUsd,
+      danaUsd,
+      isPersistent30d,
+      expiresAt,
+      xPos,
+      zPos,
+      rejoiceCount: 1,
+      giftToken,
+      createdAt: now,
+    });
+    void syncDanaLedgerToSupabase({
+      id: danaId,
+      sourceType: 'offering',
+      sourceId: id,
+      grossUsd: amountUsd,
+      danaUsd,
+      causeName: 'Global Buddhist Humanitarian & Reforestation Fund',
+      createdAt: now,
+    });
 
     const publicOffering = {
       id,
